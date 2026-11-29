@@ -13,7 +13,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Response, HTTPException
 from fastapi.responses import RedirectResponse, StreamingResponse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from database.client import get_supabase_admin_client
 from database.pg import execute_sql
@@ -27,6 +27,29 @@ router = APIRouter(prefix="/track", tags=["Email Tracking"])
 def get_supabase():
     """Get database client"""
     return get_supabase_admin_client()
+
+
+# Opens/clicks this soon after sending are mail scanners or image prefetch, not people.
+SCANNER_WINDOW = timedelta(minutes=2)
+
+
+def _as_utc(v) -> Optional[datetime]:
+    if not v:
+        return None
+    if isinstance(v, str):
+        try:
+            v = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(v, datetime):
+        return None
+    return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+
+
+def _is_instant(event_at, sent_at) -> bool:
+    """True when event_at falls inside SCANNER_WINDOW after sent_at."""
+    ev, st = _as_utc(event_at), _as_utc(sent_at)
+    return bool(ev and st and ev - st < SCANNER_WINDOW)
 
 
 def _find_sent_email(tracking_token: str) -> Optional[dict]:
@@ -81,6 +104,15 @@ async def track_email_open(tracking_token: str):
                 supabase.table("sent_emails").update({
                     "opened_at": datetime.utcnow().isoformat(),
                     "status": "opened"
+                }).eq("id", email_id).execute()
+        elif _is_instant(sent.get("opened_at"), sent.get("sent_at")) and \
+                not _is_instant(datetime.now(timezone.utc), sent.get("sent_at")):
+            # The first "open" came within seconds of sending (a mail scanner or
+            # image prefetch). A later open is a person: keep that time instead,
+            # so engagement checks (follow-ups) can tell the two apart.
+            with brand_scope(sent["brand_id"]):
+                supabase.table("sent_emails").update({
+                    "opened_at": datetime.utcnow().isoformat()
                 }).eq("id", email_id).execute()
 
         # Always return the tracking pixel

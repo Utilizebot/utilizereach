@@ -475,7 +475,11 @@ def next_followup(sb):
         f"SELECT recipient_email, recipient_name, campaign_id, count(*) touches, "
         f"max(sent_at) last_sent, bool_or(replied_at IS NOT NULL) replied, "
         f"bool_or(bounced_at IS NOT NULL) bounced, "
-        f"bool_or(opened_at IS NOT NULL) opened, bool_or(clicked_at IS NOT NULL) clicked, "
+        # engagement ignores opens/clicks in the first 2 min after a send: mail
+        # scanners and image prefetch, not people (scanner-proof follow-up gate)
+        f"bool_or(opened_at >= sent_at + interval '2 minutes') opened, "
+        f"bool_or(clicked_at >= sent_at + interval '2 minutes' OR EXISTS (SELECT 1 FROM email_clicks c "
+        f"WHERE c.sent_email_id = sent_emails.id AND c.clicked_at >= sent_emails.sent_at + interval '2 minutes')) clicked, "
         f"(array_agg(from_email ORDER BY sent_at DESC))[1] last_persona "
         f"FROM sent_emails WHERE brand_id=%s AND campaign_id IN ({ph}) AND recipient_email IS NOT NULL "
         f"GROUP BY recipient_email, recipient_name, campaign_id", [_bid()] + ids) or []
