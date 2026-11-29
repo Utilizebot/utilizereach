@@ -1,9 +1,15 @@
 """One-click unsubscribe / opt-out for cold outreach (PUBLIC - no login).
 
 Campaign emails carry a link to /api/unsubscribe?e=<email>&t=<token>[&b=<brand_id>].
-Clicking it records the opt-out in THAT brand's email_exclusions (so the brand
+Opening it (GET) only shows a "Yes, unsubscribe me" button and records nothing:
+corporate mail scanners (Safe Links, Mimecast, Proofpoint...) open every link in
+an incoming email seconds after delivery, and a GET that unsubscribed would
+opt people out who never asked. Pressing the button POSTs back to the same
+URL, which records the opt-out in THAT brand's email_exclusions (so the brand
 never emails the address again) and email_unsubscribes, marks the brand's
-matching new leads unqualified, and shows a small confirmation page.
+matching new leads unqualified, and shows a small confirmation page. The POST
+also accepts the parameters in the query string, so an RFC 8058 one-click
+(List-Unsubscribe-Post) request works too.
 
 Token = sha256(email + brand.unsub_salt)[:12] - a lightweight signature so
 people can only opt themselves out. Brand 1 (the default brand) keeps the
@@ -22,8 +28,9 @@ import hmac
 import html
 import logging
 from typing import Optional
+from urllib.parse import parse_qs
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
 from database import brands as brand_catalog
@@ -87,15 +94,16 @@ def _brand_footer(brand: Optional[dict]) -> str:
     return html.escape(" · ".join(parts))
 
 
-def _page(title: str, msg: str, brand: Optional[dict] = None) -> str:
+def _page(title: str, msg: str, brand: Optional[dict] = None, icon: str = "✅") -> str:
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
 <title>{title}</title></head>
 <body style="font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7fb;margin:0;
 display:flex;align-items:center;justify-content:center;min-height:100vh">
 <div style="background:#fff;border:1px solid #eceef3;border-radius:16px;padding:40px;max-width:440px;
 text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.05)">
-<div style="font-size:40px">✅</div>
+<div style="font-size:40px">{icon}</div>
 <h1 style="font-size:20px;color:#111;margin:12px 0 6px">{title}</h1>
 <p style="color:#666;font-size:15px;line-height:1.5">{msg}</p>
 <p style="color:#aaa;font-size:12px;margin-top:20px">{_brand_footer(brand)}</p>
@@ -122,24 +130,68 @@ def _record_opt_out(brand_id: str, email: str) -> None:
         )
 
 
-@router.get("/unsubscribe", response_class=HTMLResponse)
-async def unsubscribe(e: str = "", t: str = "", b: str = ""):
-    email = (e or "").strip().lower()
-    brand_ref = (b or "").strip()
-    if not email or "@" not in email:
-        return HTMLResponse(_page("Invalid link", "This unsubscribe link is not valid."), status_code=400)
-
+def _resolve(email: str, token: str, brand_ref: str) -> Optional[dict]:
+    """The brand this signed link belongs to, or None when the link is invalid."""
     try:
-        brand = _match_brand(email, t, brand_ref)
+        return _match_brand(email, token, brand_ref)
     except Exception as exc:  # brand catalog unreadable (DB down)
         logger.warning("unsubscribe: brand catalog unavailable: %s", exc)
         # Legacy brand-1 links still validate with the original salt.
-        brand = None
-        if (not brand_ref or brand_ref.lower() in (DEFAULT_BRAND_ID, DEFAULT_BRAND_SLUG)) and _token_ok(email, t, UNSUB_SALT):
-            brand = {"id": DEFAULT_BRAND_ID}
+        if (not brand_ref or brand_ref.lower() in (DEFAULT_BRAND_ID, DEFAULT_BRAND_SLUG)) and _token_ok(email, token, UNSUB_SALT):
+            return {"id": DEFAULT_BRAND_ID}
+        return None
 
+
+def _sender_phrase(brand: dict) -> str:
+    if brand_catalog.is_default_brand(brand):
+        return "from us"
+    label = _brand_label(brand)
+    return f"from {html.escape(label)}" if label else "from us"
+
+
+def _invalid(msg: str = "This unsubscribe link is not valid or has expired.") -> HTMLResponse:
+    return HTMLResponse(_page("Invalid link", msg, icon="⚠️"), status_code=400)
+
+
+@router.get("/unsubscribe", response_class=HTMLResponse)
+async def unsubscribe(e: str = "", t: str = "", b: str = ""):
+    """Show the confirm button. Records NOTHING: link scanners only ever GET."""
+    email = (e or "").strip().lower()
+    brand_ref = (b or "").strip()
+    if not email or "@" not in email:
+        return _invalid("This unsubscribe link is not valid.")
+    brand = _resolve(email, t, brand_ref)
     if not brand:
-        return HTMLResponse(_page("Invalid link", "This unsubscribe link is not valid or has expired."), status_code=400)
+        return _invalid()
+    q = html.escape
+    form = (f'<form method="post" action="/api/unsubscribe" style="margin:22px 0 4px">'
+            f'<input type="hidden" name="e" value="{q(email)}">'
+            f'<input type="hidden" name="t" value="{q(t or "")}">'
+            f'<input type="hidden" name="b" value="{q(brand_ref)}">'
+            f'<button type="submit" style="background:#111;color:#fff;border:0;border-radius:10px;'
+            f'padding:12px 22px;font-size:15px;cursor:pointer">Yes, unsubscribe me</button></form>'
+            f'<span style="color:#999;font-size:13px">Changed your mind? Just close this page.</span>')
+    return HTMLResponse(_page("Unsubscribe?",
+                              f"Stop all further emails {_sender_phrase(brand)} to <b>{q(email)}</b>?{form}",
+                              brand, icon="✉️"))
+
+
+@router.post("/unsubscribe", response_class=HTMLResponse)
+async def unsubscribe_confirm(request: Request, e: str = "", t: str = "", b: str = ""):
+    """The button (form fields) or an RFC 8058 one-click POST (query string)."""
+    try:
+        form = parse_qs((await request.body()).decode("utf-8", "ignore"))
+    except Exception:
+        form = {}
+    pick = lambda k, d: (form.get(k) or [d])[0]
+    email = (pick("e", e) or "").strip().lower()
+    token = pick("t", t) or ""
+    brand_ref = (pick("b", b) or "").strip()
+    if not email or "@" not in email:
+        return _invalid("This unsubscribe link is not valid.")
+    brand = _resolve(email, token, brand_ref)
+    if not brand:
+        return _invalid()
 
     try:
         _record_opt_out(brand["id"], email)
@@ -147,12 +199,7 @@ async def unsubscribe(e: str = "", t: str = "", b: str = ""):
         # never show an error to the recipient; opt-out is best-effort but idempotent
         logger.warning("unsubscribe: failed to record opt-out for brand %s: %s", brand.get("id"), exc)
 
-    if brand_catalog.is_default_brand(brand):
-        sender_phrase = "from us"
-    else:
-        label = _brand_label(brand)
-        sender_phrase = f"from {html.escape(label)}" if label else "from us"
     return HTMLResponse(_page("You're unsubscribed",
-                              f"<b>{html.escape(email)}</b> won't receive any further emails {sender_phrase}. "
+                              f"<b>{html.escape(email)}</b> won't receive any further emails {_sender_phrase(brand)}. "
                               f"Sorry for the interruption.",
                               brand))
